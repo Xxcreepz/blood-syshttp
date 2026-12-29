@@ -1,0 +1,184 @@
+namespace syshttp.windows
+
+pub shareable extern service Win {
+    @target(os: "windows") fn session(@ptr name: [u16], mode: u32, a: u64, b: u64, c: u32) -> u64 = "WinHttpOpen"
+    @target(os: "windows") fn timeouts(h: u64, a: i32, b: i32, c: i32, d: i32) -> i32 = "WinHttpSetTimeouts"
+    @target(os: "windows") fn tune(h: u64, what: u32, mut v: u32, n: u32) -> i32 = "WinHttpSetOption"
+    @target(os: "windows") fn connect(h: u64, @ptr host: [u16], port: u16, nada: u32) -> u64 = "WinHttpConnect"
+    @target(os: "windows") fn native(h: u64, @ptr verbo: [u16], @ptr path: [u16], version: u64, de: u64, acepta: u64, mode: u32) -> u64 = "WinHttpOpenRequest"
+    @target(os: "windows") fn header(h: u64, @ptr t: [u16], n: u32, mode: u32) -> i32 = "WinHttpAddRequestHeaders"
+    @target(os: "windows") fn send(h: u64, headers: u64, n: u32, @ptr body: Option<[u8]>, k: u32, total: u32, x: u64) -> i32 = "WinHttpSendRequest"
+    @target(os: "windows") fn receive(h: u64, nada: u64) -> i32 = "WinHttpReceiveResponse"
+    @target(os: "windows") fn look(h: u64, what: u32, @ptr mut b: [u8], mut n: u32) -> i32 = "WinHttpQueryOption"
+    @target(os: "windows") fn number(h: u64, what: u32, name: u64, mut v: u32, mut n: u32, i: u64) -> i32 = "WinHttpQueryHeaders"
+    @target(os: "windows") fn text_at(h: u64, what: u32, name: u64, @ptr mut b: [u16], mut n: u32, i: u64) -> i32 = "WinHttpQueryHeaders"
+    @target(os: "windows") fn have(h: u64, mut n: u32) -> i32 = "WinHttpQueryDataAvailable"
+    @target(os: "windows") fn read(h: u64, @ptr mut b: [u8], fits: u32, mut n: u32) -> i32 = "WinHttpReadData"
+    @target(os: "windows") fn close(h: u64) -> i32 = "WinHttpCloseHandle"
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+    @target(os: "windows") fn startup(version: u16, @ptr mut b: [u8]) -> i32 = "WSAStartup"
+    @target(os: "windows") fn find_entry(@ptr host: [u16], @ptr port: [u16], native: u64, mut r: u64) -> i32 = "GetAddrInfoW"
+    @target(os: "windows") fn copy_out(@ptr mut a: [u8], de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "windows") fn read_u64(mut v: u64, de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "windows") fn free(r: u64) = "FreeAddrInfoW"
+}
+
+priv fn w(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+fn abort(p: u64) needs { Win } { if std.os.target() is .Windows && p != 0 { let _ = Win.close(p) } }
+
+priv fn is_private_sockaddr(b: [u8]) -> bool {
+    if b.len() < 24 { return true }
+    let family = b[0].to_u32() | b[1].to_u32() << 8
+    if family == 2 { syshttp.is_private_v4(b[4].to_u32() << 24 | b[5].to_u32() << 16 | b[6].to_u32() << 8 | b[7].to_u32()) } else if family == 23 { syshttp.is_private_v6(b[8..24]) } else { true }
+}
+
+priv fn is_public_host(host: str) -> Option<bool> needs { Win } {
+    let s = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let r: u64 = 0
+    if Win.find_entry(w(s), w("443"), 0, mut r) != 0 || r == 0 { return .None }
+    let good = true
+    let i = r
+    while i != 0 {
+        let a: u64 = 0
+        let n: u64 = 0
+        let _ = Win.read_u64(mut a, i + 32, 8)
+        let _ = Win.read_u64(mut n, i + 16, 8)
+        let b: Vec<u8> = Vec.filled<u8>(28, 0)
+        let _ = Win.copy_out(mut b, a, std.num.min<u64>(n, 28))
+        if is_private_sockaddr(b.view_of()) { good = false }
+        let following: u64 = 0
+        let _ = Win.read_u64(mut following, i + 40, 8)
+        i = following
+    }
+    Win.free(r)
+    .Some(good)
+}
+
+priv fn header(q: u64, what: u32) -> str needs { Win } {
+    let b: Vec<u16> = Vec.filled<u16>(8192, 0)
+    let n: u32 = 16384
+    if Win.text_at(q, what, 0, mut b, mut n, 0) == 0 { return "" }
+    std.sys.utf16_slice_to_utf8(b.slice(0, std.num.min<u64>(n.to_u64() / 2, 8192))) ?? ""
+}
+
+priv enum Step { Done { error_text: str }, Next { url: str, same_method: bool } }
+
+pub fn reason(e: u32) -> str {
+    match e {
+        12007 => "cannot find the server; is there a connection?"
+        12029 => "could not connect to the server"
+        12002 => "the server took too long to answer"
+        12030 | 12152 => "the connection was cut"
+        12037 | 12038 | 12044 | 12045 | 12057 | 12169 | 12170 | 12175 | 12179 => "invalid certificate or insecure connection"
+        _ => "the connection failed ($e)"
+    }
+}
+
+priv fn hop(p: syshttp.Job, q: u64, url: str, send: bool, hops: u64) -> Step needs { Win, syshttp.Desk } {
+    let v: u32 = 7
+    let _ = Win.tune(q, 63, mut v, 4)
+    for x in p.headers.split("\n") { if !x.is_empty() { let _ = Win.header(q, w(x), 0xFFFF_FFFF, 0xA000_0000) } }
+    let n = if send { p.body.len().to_u32() } else { 0u32 }
+    let body: Option<[u8]> = if send { .Some(p.body.view_of()) } else { .None }
+    if Win.send(q, 0, 0, body, n, n, 0) == 0 {
+        let e = Win.last_error()
+        return .Done { error_text: reason(e) }
+    }
+    if p.public {
+        let ci: Vec<u8> = Vec.filled<u8>(264, 0)
+        ci[0] = 8
+        ci[1] = 1
+        let k: u32 = 264
+        if Win.look(q, 93, mut ci, mut k) == 0 || is_private_sockaddr(ci.view_of()[136..264]) { return .Done { error_text: syshttp.PRIVATE_ADDRESS } }
+    }
+    if Win.receive(q, 0) == 0 {
+        let e = Win.last_error()
+        return .Done { error_text: reason(e) }
+    }
+    let s: u32 = 0
+    let k: u32 = 4
+    let _ = Win.number(q, 0x2000_0013, 0, mut s, mut k, 0)
+    syshttp.Desk.set_head(p.id, s.to_u64(), header(q, 1))
+    let a = if p.public && s >= 300 && s < 400 && hops < 5 { header(q, 33) } else { "" }
+    if !a.is_empty() { return if syshttp.clean_url(syshttp.resolve(url, a), true) is .Some(u) { .Next { url: u, same_method: s == 307 || s == 308 } } else { .Done { error_text: syshttp.PRIVATE_ADDRESS } } }
+    let b: Vec<u8> = Vec.filled<u8>(16384, 0)
+    loop {
+        let have: u32 = 0
+        let m: u32 = 0
+        if Win.have(q, mut have) == 0 || (have > 0 && Win.read(q, mut b, std.num.min<u32>(have, 16384), mut m) == 0) { return .Done { error_text: "the connection was cut" } }
+        if m == 0 { return .Done { error_text: "" } }
+        if !syshttp.Desk.append(p.id, b.view_of()[0..m.to_u64()]) { return .Done { error_text: if p.public { "" } else { "response too large" } } }
+    }
+}
+
+priv fn serve(p: syshttp.Job) needs { Win, syshttp.Desk } {
+    let http = p.url.starts_with("http://")
+    let s = Win.session(w("syshttp"), if p.public || http { 1 } else { 4 }, 0, 0, 0)
+    if s == 0 {
+        syshttp.Desk.finish(p.id, "the connection failed")
+        return
+    }
+    let ms = std.num.min<u64>(p.timeout_s * 1000, 600_000).to_i32()
+    let _ = Win.timeouts(s, ms, ms, ms, ms)
+    let v: u32 = 1
+    let _ = Win.tune(s, 118, mut v, 4)
+    let url = p.url.clone()
+    let send = !p.body.is_empty()
+    let hops: u64 = 0
+    let error_text = ""
+    loop {
+        let (host, port, path) = syshttp.split_url(url)
+        if p.public {
+            let good = is_public_host(host)
+            if !(good is .Some(true)) {
+                error_text = if good is .None { reason(12007) } else { syshttp.PRIVATE_ADDRESS }
+                break
+            }
+        }
+        let c = Win.connect(s, w(host), port, 0)
+        let q = if c == 0 { 0u64 } else { Win.native(c, w(if send { "POST" } else { "GET" }), w(path), 0, 0, 0, if http { 0 } else { 0x0080_0000 }) }
+        if q == 0 {
+            if c != 0 { let _ = Win.close(c) }
+            error_text = "the connection failed"
+            break
+        }
+        let r: Step = if syshttp.Desk.attach(p.id, q) { hop(p, q, url, send, hops) } else {
+            let _ = Win.close(q)
+            .Done { error_text: "" }
+        }
+        abort(syshttp.Desk.detach(p.id))
+        let _ = Win.close(c)
+        match r {
+            .Done { error_text: f } => {
+                error_text = f.clone()
+                break
+            }
+            .Next { url: u, same_method } => {
+                if !same_method { send = false }
+                url = u.clone()
+                syshttp.Desk.follow(p.id, u)
+                hops += 1
+            }
+        }
+    }
+    let _ = Win.close(s)
+    syshttp.Desk.finish(p.id, error_text)
+}
+
+fn run() needs { Win, syshttp.Desk, std.tasks.Tasks } {
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let d: Vec<u8> = Vec.filled<u8>(512, 0)
+        let _ = Win.startup(0x0202, mut d)
+        while !syshttp.Desk.stopping() {
+            for p in syshttp.Desk.take_jobs() {
+                syshttp.Desk.set_aside(p)
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { if syshttp.Desk.pick_up() is .Some(q) { serve(q) } }
+                workers.push_linear(move t)
+            }
+            syshttp.Desk.wait()
+        }
+        for t in move workers { std.tasks.Task.cancel(move t) }
+    }
+}

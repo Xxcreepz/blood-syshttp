@@ -1,0 +1,7 @@
+/// `blood run example.main -- https://example.com`
+Package {
+    name: "example"
+    entry: "example.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "syshttp", allow_ffi: true }]
+}

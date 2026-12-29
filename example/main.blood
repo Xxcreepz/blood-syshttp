@@ -1,0 +1,25 @@
+namespace example
+
+priv fn fetch(url: str) -> u8 needs { syshttp.Http, std.sys.Stdio, std.sys.Clock } {
+    let h = syshttp.Http.open_public(url, "User-Agent: syshttp", "", 10)
+    if h == 0 { return 2 }
+    let n: u64 = 0
+    while syshttp.Http.read(h) is .Some(b) { if b.is_empty() { std.time.sleep(std.time.millis(5)) } else { n += b.len() } }
+    let e = syshttp.Http.error_text(h)
+    let _ = std.sys.Stdio.write_out("${syshttp.Http.status(h)} $n bytes ${syshttp.Http.final_url(h)} $e\n") ?? ()
+    syshttp.Http.close(h)
+    if e.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, syshttp.Live, std.tasks.PoolTasks } {
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { syshttp.Engine.run() }
+            let a = std.os.args()
+            let r = fetch(if a.is_empty() { "https://example.com" } else { a[0] })
+            syshttp.Engine.stop()
+            std.tasks.Task.join_ok<()>(move t)
+            r
+        }
+    } }
+}

@@ -1,0 +1,43 @@
+namespace syshttp
+
+test "only safe addresses" {
+    assert (clean_url("https://a.co", false) ?? "") == "https://a.co"
+    assert (clean_url("HTTPS://a.co:443/x?y#z", false) ?? "") == "https://a.co/x?y#z"
+    assert (clean_url("http://a.co:80/x", true) ?? "") == "https://a.co/x"
+    assert (clean_url("https://[2606:4700::1]:443/", true) ?? "") == "https://[2606:4700::1]/"
+    assert (clean_url("https://a.co/@b:1", false) ?? "") == "https://a.co/@b:1"
+    for x in ["http://a.co", "ftp://a.co", "https://", "https://a:b@c.co/", "https://a.co:8443/", "https://a.co:80/", "https://a.co\\@b.co/", "https://a.co/ x", "https://a.co/\r\nX: y", "https:///x", "https://:443/", "javascript:1", ""] { assert clean_url(x, false) is .None }
+    assert is_loopback_url("http://127.0.0.1:11434/api") && !is_loopback_url("http://127.0.0.1.evil.co/") && !is_loopback_url("http://127.0.0.1@evil.co/")
+}
+
+priv fn v4(a: u32, b: u32, c: u32, d: u32) -> bool { is_private_v4(a << 24 | b << 16 | c << 8 | d) }
+
+test "private networks" {
+    assert v4(127, 0, 0, 1) && v4(10, 1, 1, 1) && v4(192, 168, 1, 1) && v4(172, 16, 0, 1) && v4(172, 31, 255, 1) && v4(169, 254, 169, 254) && v4(100, 64, 0, 1) && v4(0, 0, 0, 0) && v4(224, 0, 0, 1) && v4(198, 18, 0, 1)
+    assert !v4(8, 8, 8, 8) && !v4(172, 32, 0, 1) && !v4(100, 128, 0, 1) && !v4(192, 169, 0, 1)
+    let b: Vec<u8> = Vec.filled<u8>(16, 0)
+    b[15] = 1
+    assert is_private_v6(b.view_of())
+    b[0] = 0xFE
+    b[1] = 0x80
+    assert is_private_v6(b.view_of())
+    b[0] = 0x26
+    assert !is_private_v6(b.view_of())
+    let c: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 168, 1, 1]
+    assert is_private_v6(c.view_of())
+    assert is_private_v6(c.view_of()[0..4])
+}
+
+test "where a redirect leads" {
+    let u = "https://a.co/b/c?d=/e"
+    assert resolve(u, "https://z.co/") == "https://z.co/"
+    assert resolve(u, "//z.co/x") == "https://z.co/x"
+    assert resolve(u, "/x") == "https://a.co/x"
+    assert resolve(u, "x") == "https://a.co/b/x"
+    assert resolve(u, "?q") == "https://a.co/b/c?q"
+    assert resolve("https://a.co", "x") == "https://a.co/x"
+    let (s, p, r) = split_url("http://127.0.0.1:11434/api?x#y")
+    assert s == "127.0.0.1" && p == 11434 && r == "/api?x"
+    let (t, q, k) = split_url("https://a.co?x")
+    assert t == "a.co" && q == 443 && k == "/?x"
+}

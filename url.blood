@@ -1,0 +1,65 @@
+namespace syshttp
+
+const PRIVATE_ADDRESS: str = "that address is private or not secure"
+
+pub fn is_private_v4(i: u32) -> bool {
+    let p = i >> 24
+    let q = i >> 16 & 255
+    p == 0 || p == 10 || p == 127 || p >= 224 || (p == 100 && q >= 64 && q < 128) || (p == 169 && q == 254) || (p == 172 && q >= 16 && q < 32) || (p == 192 && q == 168) || (p == 192 && q == 0) || (p == 198 && (q == 18 || q == 19))
+}
+
+pub fn is_private_v6(b: [u8]) -> bool {
+    if b.len() < 16 { return true }
+    let zeros = true
+    for i in 0..10u64 { if b[i] != 0 { zeros = false } }
+    if zeros && b[10] == 255 && b[11] == 255 { return is_private_v4(b[12].to_u32() << 24 | b[13].to_u32() << 16 | b[14].to_u32() << 8 | b[15].to_u32()) }
+    b[0] & 0xE0 != 0x20
+}
+
+pub fn is_loopback_url(u: str) -> bool { u.starts_with("http://127.0.0.1/") || u.starts_with("http://127.0.0.1:") || u == "http://127.0.0.1" }
+
+pub fn clean_url(u: str, post_bytes: bool) -> Option<str> {
+    let l = u.lower()
+    let r = if l.starts_with("https://") { u[8..u.len()].clone() } else if post_bytes && l.starts_with("http://") { u[7..u.len()].clone() } else { return .None }
+    let b = std.bytes.of_str(r)
+    let n = b.len()
+    for i in 0..b.len() {
+        if b[i] <= 32 || b[i] == 127 || b[i] == 92 { return .None }
+        if n == b.len() && (b[i] == 47 || b[i] == 63 || b[i] == 35) { n = i }
+    }
+    let host = r[0..n].clone()
+    if host.is_empty() || host.contains("@") { return .None }
+    let c = std.bytes.of_str(host)
+    let second = n
+    for i in 0..n { if c[i] == 58 { second = i } else if c[i] == 93 { second = n } }
+    let port = host[second..n].clone()
+    if second == 0 || !(port.is_empty() || port == ":443" || (post_bytes && port == ":80")) { return .None }
+    .Some("https://${host[0..second]}${r[n..r.len()]}")
+}
+
+fn split_url(u: str) -> (str, u16, str) {
+    let https = u.starts_with("https://")
+    let r = u[if https { 8 } else { 7 }..u.len()].clone()
+    r = r[0..r.find("#") ?? r.len()].clone()
+    let n = std.num.min<u64>(r.find("/") ?? r.len(), r.find("?") ?? r.len())
+    let path = r[n..r.len()].clone()
+    let host = r[0..n].clone()
+    let port: u16 = if https { 443 } else { 80 }
+    if !https { if host.contains(":") {
+        let k = host.find(":") ?? 0
+        port = std.num.min<u64>(std.num.parse_u64(host[k + 1..host.len()]) ?? 0, 65535).to_u16()
+        host = host[0..k].clone()
+    } }
+    (host, port, if path.starts_with("/") { path } else { "/$path" })
+}
+
+pub fn resolve(u: str, l: str) -> str {
+    let m = l.lower()
+    if m.starts_with("http://") || m.starts_with("https://") { return l.clone() }
+    if l.starts_with("//") { return "https:$l" }
+    let (host, _, path) = split_url(u)
+    if l.starts_with("/") { return "https://$host$l" }
+    let base = path[0..path.find("?") ?? path.len()].clone()
+    if !l.starts_with("?") { base = base[0..(base.rfind("/") ?? 0) + 1].clone() }
+    "https://$host$base$l"
+}

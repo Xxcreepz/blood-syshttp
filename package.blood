@@ -1,0 +1,15 @@
+/// HTTPS through the operating system: libcurl on macOS and Linux, WinHTTP on Windows. Pure Blood, no C sources.
+Package {
+    name: "syshttp"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "dlopen", "dlsym", "calloc", "realloc", "free", "memcpy", "strlen", "socket", "fcntl", "syshttp_on_data", "syshttp_on_socket",
+            "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpSetOption", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpAddRequestHeaders", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpQueryOption", "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpQueryDataAvailable", "WinHttpCloseHandle",
+            "curl_easy_setopt", "curl_easy_getinfo", "GetLastError", "WSAStartup", "GetAddrInfoW", "FreeAddrInfoW",
+        ]
+        macos: Link { libs: ["curl"] }
+        linux: Link { libs: ["dl"] }
+        windows: Link { libs: ["winhttp", "ws2_32"] }
+    }
+}

@@ -1,0 +1,319 @@
+namespace syshttp.curl
+
+/// The C library. Addresses travel as numbers.
+pub shareable extern service C {
+    @target(os: "linux", os: "macos") fn open(name: std.ffi.CStr, mode: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") fn find_entry(h: u64, n: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux", os: "macos") fn native(n: u64, t: u64) -> u64 = "calloc"
+    @target(os: "linux", os: "macos") fn grow(p: u64, n: u64) -> u64 = "realloc"
+    @target(os: "linux", os: "macos") fn free(p: u64) = "free"
+    @target(os: "linux", os: "macos") fn copy(a: u64, de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn copy_in(a: u64, @ptr de: [u8], n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn copy_out(@ptr mut a: [u8], de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn read(mut v: u64, de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn read_i32(mut v: i32, de: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn write_u64(a: u64, mut v: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn length(p: u64) -> u64 = "strlen"
+    @target(os: "linux", os: "macos") fn socket(family: i32, content_type: i32, protocolo: i32) -> i32 = "socket"
+    @target(os: "linux", os: "macos") fn fcntl(fd: i32, what: i32, ...v: i32) -> i32 = "fcntl"
+    // Darwin arm64 passes variadic arguments on the stack and `@indirect` cannot be variadic, so these two are linked by name there
+    @target(os: "macos") fn put(c: u64, what: i32, ...v: i64) -> i32 = "curl_easy_setopt"
+    @target(os: "macos") fn look(c: u64, what: i32, ...p: u64) -> i32 = "curl_easy_getinfo"
+    @target(os: "linux", os: "macos") @c_symbol("syshttp_on_data") fn on_data() -> std.ffi.CFn<u64>
+    @target(os: "linux", os: "macos") @c_symbol("syshttp_on_socket") fn on_socket() -> std.ffi.CFn<u64>
+}
+
+/// libcurl, found with `dlopen` on first use.
+pub shareable extern service Curl {
+    @target(os: "linux", os: "macos") @indirect fn global_init(f: u64, what: i64) -> i32
+    @target(os: "linux", os: "macos") @indirect fn create(f: u64) -> u64
+    @target(os: "linux", os: "macos") @indirect fn call1(f: u64, c: u64) -> i32
+    @target(os: "linux", os: "macos") @indirect fn second(f: u64, m: u64, c: u64) -> i32
+    @target(os: "linux") @indirect fn put(f: u64, c: u64, what: i32, v: i64) -> i32
+    @target(os: "linux") @indirect fn look(f: u64, c: u64, what: i32, p: u64) -> i32
+    @target(os: "linux", os: "macos") @indirect fn append(f: u64, l: u64, t: u64) -> u64
+    @target(os: "linux", os: "macos") @indirect fn last_error(f: u64, e: i32) -> u64
+    @target(os: "linux", os: "macos") @indirect fn perform(f: u64, m: u64, mut remaining: i32) -> i32
+    @target(os: "linux", os: "macos") @indirect fn poll(f: u64, m: u64, nada: u64, cuantos: u32, ms: i32, mut n: i32) -> i32
+    @target(os: "linux", os: "macos") @indirect fn message(f: u64, m: u64, mut remaining: i32) -> u64
+}
+
+@derive(Copy)
+struct Lib { create: u64, put: u64, look: u64, free: u64, append: u64, drain: u64, last_error: u64, multi: u64, enter: u64, leave: u64, perform: u64, poll: u64, wake: u64, message: u64, stopping: u64 }
+
+/// Received bytes, in C memory because libcurl writes them: six words (address, used, capacity, public, blocked, full).
+priv const USED: u64 = 1
+priv const CAPACITY: u64 = 2
+priv const PUBLIC: u64 = 3
+priv const BLOCKED: u64 = 4
+priv const FULL: u64 = 5
+
+priv fn read(p: u64, i: u64) -> u64 needs { C } {
+    let v: u64 = 0
+    let _ = C.read(mut v, p + 8 * i, 8)
+    v
+}
+
+priv fn read_i32(p: u64) -> i32 needs { C } {
+    let v: i32 = 0
+    let _ = C.read_i32(mut v, p, 4)
+    v
+}
+
+priv fn put(p: u64, i: u64, v: u64) needs { C } {
+    let x = v
+    let _ = C.write_u64(p + 8 * i, mut x, 8)
+}
+
+/// `CURLOPT_WRITEFUNCTION`.
+@c_fn("syshttp_on_data")
+priv fn on_data(p: u64, a: u64, b: u64, sink: u64) -> u64 {
+    if std.os.target() is .Windows { return 0 }
+    provide { C } {
+        let n = a * b
+        let have = read(sink, USED)
+        if have + n > 16 << 20 {
+            put(sink, FULL, 1)
+            return 0
+        }
+        if have + n > read(sink, CAPACITY) {
+            let c = std.num.max<u64>(65536, (have + n) * 2)
+            let q = C.grow(read(sink, 0), c)
+            if q == 0 { return 0 }
+            put(sink, 0, q)
+            put(sink, CAPACITY, c)
+        }
+        if n > 0 { let _ = C.copy(read(sink, 0) + have, p, n) }
+        put(sink, USED, have + n)
+        n
+    }
+}
+
+/// `CURLOPT_OPENSOCKETFUNCTION`: sees the address about to be dialed, so a DNS name cannot hide a private one.
+@c_fn("syshttp_on_socket")
+priv fn on_socket(sink: u64, _para: i32, a: u64) -> i32 {
+    if std.os.target() is .Windows { return 0 - 1 }
+    provide { C } {
+        let family = read_i32(a)
+        if read(sink, PUBLIC) != 0 {
+            let refuse = true
+            let b: Vec<u8> = Vec.filled<u8>(24, 0)
+            let _ = C.copy_out(mut b, a + 16, if family == 2 { 8 } else { 24 })
+            if family == 2 {
+                refuse = syshttp.is_private_v4(b[4].to_u32() << 24 | b[5].to_u32() << 16 | b[6].to_u32() << 8 | b[7].to_u32())
+            } else if family == (if std.os.target() is .MacOs { 30i32 } else { 10i32 }) {
+                refuse = syshttp.is_private_v6(b.view_of()[8..24])
+            }
+            if refuse {
+                put(sink, BLOCKED, 1)
+                return 0 - 1
+            }
+        }
+        let fd = C.socket(family, read_i32(a + 4), read_i32(a + 8))
+        if fd >= 0 { let _ = C.fcntl(fd, 2, 1) }
+        fd
+    }
+}
+
+priv fn load() -> Option<Lib> needs { C, Curl } {
+    let h: u64 = 0
+    if std.os.target() is .MacOs { h = C.open(c"/usr/lib/libcurl.4.dylib", 2) } else {
+        h = C.open(c"libcurl.so.4", 2)
+        if h == 0 { h = C.open(c"libcurl-gnutls.so.4", 2) }
+    }
+    if h == 0 { return .None }
+    let g = C.find_entry(h, c"curl_global_init")
+    let l = Lib {
+        create: C.find_entry(h, c"curl_easy_init"), put: C.find_entry(h, c"curl_easy_setopt"), look: C.find_entry(h, c"curl_easy_getinfo"), free: C.find_entry(h, c"curl_easy_cleanup"), append: C.find_entry(h, c"curl_slist_append")
+        drain: C.find_entry(h, c"curl_slist_free_all"), last_error: C.find_entry(h, c"curl_easy_strerror"), multi: C.find_entry(h, c"curl_multi_init"), enter: C.find_entry(h, c"curl_multi_add_handle"), leave: C.find_entry(h, c"curl_multi_remove_handle")
+        perform: C.find_entry(h, c"curl_multi_perform"), poll: C.find_entry(h, c"curl_multi_poll"), wake: C.find_entry(h, c"curl_multi_wakeup"), message: C.find_entry(h, c"curl_multi_info_read"), stopping: C.find_entry(h, c"curl_multi_cleanup")
+    }
+    for f in [g, l.create, l.put, l.look, l.free, l.append, l.drain, l.last_error, l.multi, l.enter, l.leave, l.perform, l.poll, l.wake, l.message, l.stopping] { if f == 0 { return .None } }
+    if Curl.global_init(g, 3) != 0 { .None } else { .Some(l) }
+}
+
+fn wake(m: u64, f: u64) needs { Curl } { if !(std.os.target() is .Windows) && m != 0 { let _ = Curl.call1(f, m) } }
+
+priv fn to_c(b: [u8]) -> u64 needs { C } {
+    let p = C.native(b.len() + 1, 1)
+    if p != 0 && !b.is_empty() { let _ = C.copy_in(p, b, b.len()) }
+    p
+}
+
+priv fn text_at(p: u64) -> str needs { C } {
+    if p == 0 { return "" }
+    let b: Vec<u8> = Vec.filled<u8>(std.num.min<u64>(C.length(p), 16_000), 0)
+    if b.is_empty() { return "" }
+    let n = b.len()
+    let _ = C.copy_out(mut b, p, n)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv struct Xfer { id: u64, c: u64, list: u64, sink: u64, body: u64, url: str, public: bool, hops: u64 }
+
+priv fn set_opt(l: Lib, c: u64, what: i32, v: u64) needs { C, Curl } {
+    let _ = if std.os.target() is .MacOs { C.put(c, what, v.to_i64()) } else { Curl.put(l.put, c, what, v.to_i64()) }
+}
+
+priv fn info(l: Lib, c: u64, what: i32) -> u64 needs { C, Curl } {
+    let p = C.native(1, 8)
+    if p == 0 { return 0 }
+    let _ = if std.os.target() is .MacOs { C.look(c, what, p) } else { Curl.look(l.look, c, what, p) }
+    let v = read(p, 0)
+    C.free(p)
+    v
+}
+
+priv fn set_text(l: Lib, c: u64, what: i32, t: str) needs { C, Curl } {
+    let p = to_c(std.bytes.of_str(t))
+    set_opt(l, c, what, p)
+    C.free(p)
+}
+
+priv fn begin(l: Lib, m: u64, p: syshttp.Job) -> Option<Xfer> needs { C, Curl } {
+    let c = Curl.create(l.create)
+    if c == 0 { return .None }
+    let sink = C.native(6, 8)
+    if p.public { put(sink, PUBLIC, 1) }
+    let list: u64 = 0
+    for x in p.headers.split("\n") { if !x.is_empty() {
+        let t = to_c(std.bytes.of_str(x))
+        list = Curl.append(l.append, list, t)
+        C.free(t)
+    } }
+    let body: u64 = 0
+    if !p.body.is_empty() {
+        let t = to_c(std.bytes.of_str("Expect:"))
+        list = Curl.append(l.append, list, t)
+        C.free(t)
+        body = to_c(p.body.view_of())
+        set_opt(l, c, 47, 1)
+        set_opt(l, c, 10015, body)
+        set_opt(l, c, 30120, p.body.len())
+    }
+    set_text(l, c, 10002, p.url)
+    set_opt(l, c, 99, 1)
+    set_opt(l, c, 10023, list)
+    set_opt(l, c, 52, 0)
+    set_opt(l, c, 78, p.timeout_s)
+    set_opt(l, c, 19, 1)
+    set_opt(l, c, 20, p.timeout_s)
+    set_text(l, c, 10102, "")
+    set_opt(l, c, 20011, C.on_data().raw())
+    set_opt(l, c, 10001, sink)
+    set_opt(l, c, 20163, C.on_socket().raw())
+    set_opt(l, c, 10164, sink)
+    let http = p.url.starts_with("http://")
+    set_opt(l, c, 181, if http { 1 } else { 2 })
+    set_opt(l, c, 64, 1)
+    set_opt(l, c, 81, 2)
+    if p.public || http { set_text(l, c, 10004, "") }
+    if p.public {
+        set_opt(l, c, 74, 1)
+        set_opt(l, c, 75, 1)
+    }
+    let _ = Curl.second(l.enter, m, c)
+    .Some(Xfer { id: p.id, c, list, sink, body, url: p.url.clone(), public: p.public, hops: 0 })
+}
+
+priv fn stopping(l: Lib, m: u64, e: Xfer) needs { C, Curl } {
+    let _ = Curl.second(l.leave, m, e.c)
+    let _ = Curl.call1(l.free, e.c)
+    if e.list != 0 { let _ = Curl.call1(l.drain, e.list) }
+    if e.body != 0 { C.free(e.body) }
+    C.free(read(e.sink, 0))
+    C.free(e.sink)
+}
+
+priv fn drain(l: Lib, e: Xfer) -> bool needs { C, Curl, syshttp.Desk } {
+    let n = read(e.sink, USED)
+    if n == 0 { return syshttp.Desk.alive(e.id) }
+    if !e.public { syshttp.Desk.set_head(e.id, info(l, e.c, 0x200002), "") }
+    let b: Vec<u8> = Vec.filled<u8>(n, 0)
+    let _ = C.copy_out(mut b, read(e.sink, 0), n)
+    put(e.sink, USED, 0)
+    if syshttp.Desk.append(e.id, b.view_of()) { return true }
+    syshttp.Desk.set_head(e.id, info(l, e.c, 0x200002), text_at(info(l, e.c, 0x100012)))
+    syshttp.Desk.finish(e.id, if e.public { "" } else { "response too large" })
+    false
+}
+
+pub fn reason(r: i32, t: str) -> str {
+    match r {
+        6 => "cannot find the server; is there a connection?"
+        7 => "could not connect to the server"
+        28 => "the server took too long to answer"
+        18 | 52 | 55 | 56 => "the connection was cut"
+        35 | 51 | 58 | 60 | 77 | 83 => "invalid certificate or insecure connection"
+        _ => t.clone()
+    }
+}
+
+priv fn finished(l: Lib, m: u64, mut e: Xfer, r: i32) -> bool needs { C, Curl, syshttp.Desk } {
+    if !drain(l, e) { return false }
+    let s = info(l, e.c, 0x200002)
+    syshttp.Desk.set_head(e.id, s, text_at(info(l, e.c, 0x100012)))
+    let a = text_at(info(l, e.c, 0x10001F))
+    let error_text = if read(e.sink, BLOCKED) != 0 { syshttp.PRIVATE_ADDRESS } else if read(e.sink, FULL) != 0 { "response too large" } else if r != 0 { reason(r, text_at(Curl.last_error(l.last_error, r))) } else { "" }
+    if !error_text.is_empty() || !e.public || s < 300 || s > 399 || a.is_empty() || e.hops >= 5 {
+        syshttp.Desk.finish(e.id, error_text)
+        return false
+    }
+    let .Some(u) = syshttp.clean_url(a, true) else {
+        syshttp.Desk.finish(e.id, syshttp.PRIVATE_ADDRESS)
+        return false
+    }
+    e.hops += 1
+    e.url = u.clone()
+    syshttp.Desk.follow(e.id, u)
+    let _ = Curl.second(l.leave, m, e.c)
+    set_text(l, e.c, 10002, u)
+    if s != 307 && s != 308 { set_opt(l, e.c, 80, 1) }
+    let _ = Curl.second(l.enter, m, e.c)
+    true
+}
+
+/// One thread for every request, over `curl_multi_poll`. Sleeps when idle.
+fn run() needs { C, Curl, syshttp.Desk } {
+        syshttp.Desk.wait()
+        let lib = load()
+        let live: Vec<Xfer> = []
+        let m: u64 = 0
+        if lib is .Some(l) {
+            m = Curl.create(l.multi)
+            syshttp.Desk.multi(m, l.wake)
+        }
+        while !syshttp.Desk.stopping() {
+            for p in syshttp.Desk.take_jobs() {
+                if lib is .Some(l) && m != 0 && begin(l, m, p) is .Some(e) { live.push(e) } else { syshttp.Desk.finish(p.id, "libcurl is not installed") }
+            }
+            let .Some(l) = lib else {
+                syshttp.Desk.wait()
+                continue
+            }
+            let remaining: i32 = 0
+            let _ = Curl.perform(l.perform, m, mut remaining)
+            let ended: Vec<(u64, i32)> = []
+            loop {
+                let x = Curl.message(l.message, m, mut remaining)
+                if x == 0 { break }
+                if read_i32(x) == 1 { ended.push((read(x, 1), read_i32(x + 16))) }
+            }
+            let kept: Vec<Xfer> = []
+            for e in live {
+                let r: Option<i32> = .None
+                for h in ended { if h.0 == e.c { r = .Some(h.1) } }
+                let x = e.clone()
+                let keep = if r is .Some(k) { finished(l, m, mut x, k) } else { drain(l, x) }
+                if keep { kept.push(x) } else { stopping(l, m, x) }
+            }
+            live = kept
+            let n: i32 = 0
+            let _ = Curl.poll(l.poll, m, 0, 0, 60_000, mut n)
+        }
+        syshttp.Desk.multi(0, 0)
+        if lib is .Some(l) {
+            for e in live { stopping(l, m, e) }
+            let _ = Curl.call1(l.stopping, m)
+        }
+}
