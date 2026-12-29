@@ -17,6 +17,6 @@ blood pkg add github:Xxcreepz/blood-syshttp@v0.1.0 --name syshttp
 
 The package needs `allow_ffi: true` on its `Dep`.
 
-Limits: GET and POST only, no cookies, 16 MiB unread per request (2 MiB for `open_public`). On Windows each request holds one `PoolTasks` thread. Intel Macs are untested. Not audited either: the TLS is the system's, the code around it is young.
+Limits: GET and POST only, no cookies, 16 MiB unread per request (2 MiB for `open_public`). While it waits, the engine keeps one `PoolTasks` slot busy (on Windows, one per request), which can delay other tasks on machines with one or two cores. Intel Macs are untested. Not audited either: the TLS is the system's, the code around it is young.
 
 MIT licensed.
