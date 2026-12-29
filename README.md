@@ -1,5 +1,7 @@
 # syshttp
 
+[![BloodPkg](https://bloodpkg.org/badge/xxcreepz/blood-syshttp.svg)](https://bloodpkg.org/pkg/xxcreepz/blood-syshttp/)
+
 HTTPS for [Blood](https://github.com/anomalyco/blood) through the operating system: the installed libcurl on macOS and Linux, WinHTTP on Windows.
 
 Blood's own `pkg/tls` is unaudited and speaks TLS 1.3 only. Until that changes, this package lets a program use the system's TLS and its certificates. It is written in Blood alone, with no C sources, but it does use FFI.
